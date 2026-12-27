@@ -331,14 +331,13 @@
 
 (define-premium-feature security-center-enabled?
   "True if the current instance has Security Center access.
-   Requires the `:admin-security-center` feature flag, a non-trial subscription,
-   a self-hosted instance, and the `security-center-disabled` setting to be unset."
+   Requires the `:admin-security-center` feature flag, a self-hosted instance,
+   and the `security-center-disabled` setting to be unset."
   :admin-security-center
   :getter (fn []
             (and (has-feature? :admin-security-center)
                  (not (is-hosted?))
                  (not (security-center-disabled))
-                 (not ((requiring-resolve 'metabase.premium-features.token-check/is-trial?)))
                  (or config/is-test? config/is-e2e?
                      (not= (mdb/db-type) :h2)))))
 
@@ -380,6 +379,11 @@
 (define-premium-feature ^{:added "0.62.0"} enable-schema-viewer?
   "Should we allow users to view database schemas as ER diagrams?"
   :schema-viewer)
+
+(define-premium-feature enable-change-log?
+  "Should we log which rows each write changes (the change log)?"
+  :change-log
+  :visibility :internal)
 
 (defn- -token-features []
   {:admin_security_center          (security-center-enabled?)

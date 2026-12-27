@@ -2,7 +2,7 @@
 # STAGE 1: builder
 ###################
 
-FROM node:22-bookworm AS builder
+FROM node:22.24.0-bookworm@sha256:9e8b1147e80ab337b0f2f41bfac690fea276ca07260da6131096cee403152d63 AS builder
 
 ARG MB_EDITION=oss
 ARG VERSION
@@ -44,7 +44,7 @@ RUN INTERACTIVE=false CI=true MB_EDITION=$MB_EDITION bin/build.sh :version ${VER
 ## jar from the previous stage rather than the local build
 
 # Pinned to the Nov 2026 OpenJDK CPU build (CVE-2026-114938 Java4Shell and the CPU fixes); bump with each JRE CPU.
-FROM eclipse-temurin:25.0.5.1_2-jre-alpine AS runner
+FROM eclipse-temurin:25.0.5.1_2-jre-alpine@sha256:69c2a26e9894016e274c880fa542956d005b3755f84db765145185e87405bd89 AS runner
 
 ENV FC_LANG=en-US LC_CTYPE=en_US.UTF-8
 

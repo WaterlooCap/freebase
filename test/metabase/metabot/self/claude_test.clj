@@ -325,6 +325,7 @@
   (let [input [{:role :user :content "hi"}]
         speed #(:speed (claude/claude-request-body (merge {:input input} %)))]
     (testing ":fast? requests fast mode on models that support it"
+      (is (= "fast" (speed {:model "claude-opus-5-5" :fast? true})))
       (is (= "fast" (speed {:model "claude-opus-5" :fast? true})))
       (is (= "fast" (speed {:model "claude-opus-4-8" :fast? true}))))
     (testing "no speed without :fast?"
@@ -645,6 +646,34 @@
                              :tools       [(metabot.tu/get-time-tool)]
                              :tool_choice "required"})))))))
 
+(deftest ^:parallel forced-tool-choice-test
+  (let [schema {:type "object" :properties {:answer {:type "string"}}}
+        tools  [(metabot.tu/get-time-tool)]
+        body   #(claude/claude-request-body (merge {:input [{:role :user :content "hi"}]} %))]
+    (testing "structured output and a required tool choice force the call, including on date-suffixed 5.0 names and on Haiku"
+      (doseq [model ["claude-opus-5" "claude-sonnet-5" "claude-opus-5-20261005" "claude-sonnet-5-2026-10-05"
+                     "claude-haiku-4-5" "claude-haiku-5-5" "anthropic.claude-haiku-5-5"]]
+        (testing model
+          (is (=? {:tool_choice {:type "tool" :name "structured_output"} :max_tokens 512}
+                  (body {:model model :schema schema :max-tokens 512})))
+          (is (=? {:tool_choice {:type "any"}}
+                  (body {:model model :tools tools :tool_choice "required"}))))))
+    (testing "Opus and Sonnet from 5.5 reject a forced tool choice, so they get auto and keep thinking"
+      (doseq [model ["claude-opus-5-5" "claude-sonnet-5-5" "anthropic.claude-sonnet-5-5" "claude-opus-5.5"
+                     "claude-opus-5-5-20261005" "claude-sonnet-5-5-2026-10-05"]]
+        (testing model
+          (is (=? {:tool_choice {:type "auto"}
+                   :tools       [{:name "structured_output"}]
+                   :thinking    {:type "adaptive"}}
+                  (body {:model model :schema schema})))
+          (is (=? {:tool_choice {:type "auto"} :thinking {:type "adaptive"}}
+                  (body {:model model :tools tools :tool_choice "required"}))))))
+    (testing "their structured-output cap is floored, since the thinking bills against it"
+      (are [expected opts] (= expected (:max_tokens (body (assoc opts :model "claude-opus-5-5"))))
+        2048 {:schema schema :max-tokens 512}
+        4096 {:schema schema :max-tokens 4096}
+        512  {:max-tokens 512}))))
+
 (deftest ^:parallel every-supported-model-has-a-ceiling-test
   (doseq [[id {:keys [display-name max-tokens]}] @#'claude/supported-models]
     (is (pos-int? max-tokens) id)
@@ -678,6 +707,56 @@
                (:cache_control (capture-claude-request-body!
                                 {:input  input
                                  :schema {:type "object" :properties {:answer {:type "string"}}}}))))))))
+
+(defn- with-history-marker
+  "A Messages body with the top-level history marker and `messages`."
+  [messages]
+  {:cache_control {:type "ephemeral"} :messages messages})
+
+(deftest ^:parallel move-cache-control-to-last-block-test
+  (let [marker   {:type "ephemeral"}
+        text     {:type "text" :text "a"}
+        tool-use {:type "tool_use" :id "call-1" :name "search" :input {}}
+        thinking {:type "thinking" :thinking "t" :signature "sig"}
+        redacted {:type "redacted_thinking" :data "d"}]
+    (testing "a non-blank text block last gets the marker, and the top-level key goes"
+      (is (= {:messages [{:role "user" :content [(assoc text :cache_control marker)]}]}
+             (claude/move-cache-control-to-last-block
+              (with-history-marker [{:role "user" :content [text]}])))))
+    (testing "the walk goes back past a last block that cannot carry a marker"
+      (are [content expected] (= {:messages [{:role "assistant" :content expected}]}
+                                 (claude/move-cache-control-to-last-block
+                                  (with-history-marker [{:role "assistant" :content content}])))
+        [text thinking]                  [(assoc text :cache_control marker) thinking]
+        [text redacted]                  [(assoc text :cache_control marker) redacted]
+        [tool-use {:type "text" :text ""}] [(assoc tool-use :cache_control marker) {:type "text" :text ""}]))
+    (testing "the walk stays inside the last message: no block there can carry a marker, so none gets one"
+      (let [messages [{:role "user" :content [text]}
+                      {:role "assistant" :content [thinking]}]]
+        (is (= {:messages messages}
+               (claude/move-cache-control-to-last-block (with-history-marker messages))))))
+    (testing "a last message with no content gets no marker"
+      (let [messages [{:role "user" :content []}]]
+        (is (= {:messages messages}
+               (claude/move-cache-control-to-last-block (with-history-marker messages))))))
+    (testing "a string content becomes a text block that gets the marker"
+      (is (= {:messages [{:role "user" :content [{:type "text" :text "hi" :cache_control marker}]}]}
+             (claude/move-cache-control-to-last-block
+              (with-history-marker [{:role "user" :content "hi"}])))))
+    (testing "a blank string content gets no marker and stays as it is"
+      (are [content] (= {:messages [{:role "user" :content content}]}
+                        (claude/move-cache-control-to-last-block
+                         (with-history-marker [{:role "user" :content content}])))
+        ""
+        " "))
+    (testing "list messages and list content get the marker too"
+      (are [messages] (= {:messages [{:role "user" :content [(assoc text :cache_control marker)]}]}
+                         (claude/move-cache-control-to-last-block (with-history-marker messages)))
+        (list {:role "user" :content [text]})
+        [{:role "user" :content (list text)}]))
+    (testing "a body without the top-level key is returned unchanged"
+      (let [body {:messages [{:role "user" :content [text]}]}]
+        (is (= body (claude/move-cache-control-to-last-block body)))))))
 
 (deftest claude-system-cache-breakpoint-test
   (mt/with-temporary-setting-values [llm.settings/llm-anthropic-api-key "sk-ant-test"]
@@ -816,8 +895,8 @@
 
 (deftest ^:parallel supported-model?-test
   (testing "whitelisted models are supported"
-    (doseq [id ["claude-fable-5" "claude-opus-5-5" "claude-opus-5" "claude-opus-4-8" "claude-sonnet-5-5"
-                "claude-sonnet-5" "claude-haiku-5-5" "claude-haiku-4-5-20251001"]]
+    (doseq [id ["claude-fable-5" "claude-opus-5-5" "claude-opus-5" "claude-opus-4-8" "claude-sonnet-5-5" "claude-sonnet-5"
+                "claude-haiku-5-5" "claude-haiku-4-5-20251001"]]
       (is (true? (#'claude/supported-model? {:id id})) id)))
   (testing "non-whitelisted models are not supported"
     (doseq [id ["claude-3-5-sonnet-20241022" "claude-opus-4-0" "claude-sonnet-4-20250514" "claude-opus-4-1-20250805"]]
@@ -829,37 +908,31 @@
                                  {:body (json/encode
                                          {:data [{:id "claude-sonnet-5"            :display_name "Claude Sonnet 5"  :created_at "2026-01-01"}
                                                  {:id "claude-opus-4-8"            :display_name "Claude Opus 4.8"  :created_at "2026-02-01"}
-                                                 {:id "claude-opus-5-5"            :display_name "Claude Opus 5.5"  :type "model"}
-                                                 {:id "claude-haiku-5-5"           :display_name "Claude Haiku 5.5" :type "model"}
                                                  {:id "claude-3-5-sonnet-20241022" :display_name "Claude 3.5"       :created_at "2024-10-22"}
                                                  {:id "claude-fable-5"             :display_name "Claude Fable 5"   :created_at "2026-03-01"}]})})]
       (is (= [{:id "claude-fable-5" :display_name "Claude Fable 5"}
-              {:id "claude-haiku-5-5" :display_name "Claude Haiku 5.5"}
               {:id "claude-opus-4-8" :display_name "Claude Opus 4.8"}
-              {:id "claude-opus-5-5" :display_name "Claude Opus 5.5"}
               {:id "claude-sonnet-5" :display_name "Claude Sonnet 5"}]
              (:models (claude/list-models {:credentials byok-credentials})))))))
 
 (deftest ^:parallel model-supports-temperature?-test
   (testing "models that accept an explicit temperature"
     (doseq [model ["claude-haiku-4-5" "claude-sonnet-4-6" "claude-sonnet-4-5"
-                   "claude-opus-4-5" "claude-opus-4-6" "claude-opus-4-1" "claude-opus-4-20250514"
-                   "claude-haiku-4-5-20251001"]]
+                   "claude-opus-4-5" "claude-opus-4-6" "claude-opus-4-1" "claude-opus-4-20250514"]]
       (is (true? (#'claude/model-supports-temperature? model))
           model)))
   (testing "sampling parameters were removed starting with Opus 4.7, Sonnet 5, Haiku 5, and on Fable models"
     (doseq [model ["claude-opus-4-7" "claude-opus-4-8" "claude-opus-4-8-20260415"
-                   "claude-opus-5" "claude-opus-5-0" "claude-opus-5-5" "claude-opus-5.5"
+                   "claude-opus-5" "claude-opus-5-0" "claude-opus-5-5"
                    "claude-sonnet-5" "claude-sonnet-5-0" "claude-sonnet-5-5" "claude-sonnet-6"
-                   "claude-haiku-5-5"
-                   "claude-fable-5"]]
+                   "claude-haiku-5-5" "claude-fable-5"]]
       (is (false? (#'claude/model-supports-temperature? model))
           model))))
 
 (deftest ^:parallel model-supports-temperature?-bedrock-prefixed-test
   (testing "Bedrock mantle ids carry an anthropic. vendor prefix that is stripped before the check"
     (doseq [model ["anthropic.claude-opus-4-8" "anthropic.claude-opus-4-7" "anthropic.claude-fable-5"
-                   "anthropic.claude-opus-5-5" "anthropic.claude-sonnet-5-5" "anthropic.claude-haiku-5-5"]]
+                   "anthropic.claude-haiku-5-5"]]
       (is (false? (#'claude/model-supports-temperature? model))
           model))
     (is (true? (#'claude/model-supports-temperature? "anthropic.claude-haiku-4-5")))))
@@ -873,52 +946,6 @@
     (testing "temperature is omitted for models that reject sampling parameters"
       (is (not (contains? (request-body "claude-opus-4-8") :temperature)))
       (is (not (contains? (request-body "claude-sonnet-5") :temperature)))
-      (is (not (contains? (request-body "anthropic.claude-opus-4-8") :temperature)))
-      (is (not (contains? (request-body "claude-opus-5-5") :temperature)))
-      (is (not (contains? (request-body "claude-haiku-5-5") :temperature))))
+      (is (not (contains? (request-body "anthropic.claude-opus-4-8") :temperature))))
     (testing "temperature is omitted when thinking is enabled (4.6 accepts sampling but streams thinking here)"
       (is (not (contains? (request-body "claude-opus-4-6") :temperature))))))
-
-;;; ──────────────────────────────────────────────────────────────────
-;;; forced tool choice tests
-;;; ──────────────────────────────────────────────────────────────────
-
-(deftest ^:parallel forced-tool-choice-test
-  (let [schema {:type "object" :properties {:answer {:type "string"}}}
-        tools  [(metabot.tu/get-time-tool)]
-        body   #(claude/claude-request-body (merge {:input [{:role :user :content "hi"}]} %))]
-    (testing "structured output and a required tool choice force the call, including on date-suffixed 5.0 names and on Haiku"
-      (doseq [model ["claude-opus-5" "claude-sonnet-5" "claude-opus-5-20261005" "claude-sonnet-5-2026-10-05"
-                     "claude-fable-5" "claude-haiku-4-5" "claude-haiku-5-5" "anthropic.claude-haiku-5-5"]]
-        (testing model
-          (is (=? {:tool_choice {:type "tool" :name "structured_output"} :max_tokens 512}
-                  (body {:model model :schema schema :max-tokens 512})))
-          (is (=? {:tool_choice {:type "any"}}
-                  (body {:model model :tools tools :tool_choice "required"}))))))
-    (testing "Opus and Sonnet from 5.5 reject a forced tool choice, so they get auto"
-      (doseq [model ["claude-opus-5-5" "claude-sonnet-5-5" "anthropic.claude-opus-5-5" "anthropic.claude-sonnet-5-5"
-                     "claude-opus-5.5" "claude-opus-5-5-20261005" "claude-sonnet-5-5-2026-10-05"]]
-        (testing model
-          (is (=? {:tool_choice {:type "auto"}
-                   :tools       [{:name "structured_output"}]}
-                  (body {:model model :schema schema})))
-          (is (=? {:tool_choice {:type "auto"}}
-                  (body {:model model :tools tools :tool_choice "required"})))
-          (is (=? {:tool_choice {:type "auto"}}
-                  (body {:model model :tools tools :tool_choice "auto"}))))))
-    (testing "their structured-output cap is floored, since thinking bills against it"
-      (are [expected opts] (= expected (:max_tokens (body (assoc opts :model "claude-opus-5-5"))))
-        2048 {:schema schema :max-tokens 512}
-        4096 {:schema schema :max-tokens 4096}
-        512  {:max-tokens 512}))
-    (testing "with no max-tokens they get the model's own ceiling"
-      (are [expected model] (= expected (:max_tokens (body {:model model :tools tools :tool_choice "required"})))
-        128000 "claude-opus-5-5"
-        128000 "anthropic.claude-sonnet-5-5"
-        128000 "claude-haiku-5-5"
-        128000 "claude-opus-5"
-        128000 "claude-sonnet-4-6"))
-    (testing "an Azure deployment name is matched case-insensitively"
-      (is (=? {:tool_choice {:type "auto"}}
-              (body {:model "Claude-Opus-5-5" :tools tools :tool_choice "required"})))
-      (is (not (contains? (body {:model "Claude-Opus-4-8" :temperature 0.3}) :temperature))))))

@@ -3,6 +3,7 @@
    [medley.core :as m]
    [metabase.api.common :as api]
    [metabase.audit-app.core :as audit]
+   [metabase.change-log.core :as change-log]
    [metabase.collections.models.collection :as collection]
    [metabase.driver :as driver]
    [metabase.models.interface :as mi]
@@ -93,10 +94,14 @@
   (derive ::mi/read-policy.full-perms-for-perms-set)
   (derive ::mi/write-policy.full-perms-for-perms-set)
   (derive :hook/timestamped?)
+  (derive :hook/change-log)
   ;; Deliberately **not** deriving from `:hook/entity-id` because we should not be randomizing the `entity_id`s on
   ;; databases, tables or fields. Since the sync process can create them in multiple instances, randomizing them would
   ;; cause duplication rather than good matching if the two instances are later linked by serdes.
   #_(derive :hook/entity-id))
+
+(methodical/defmethod change-log/ignored-columns :model/Table [_model]
+  #{:initial_sync_status :view_count})
 
 (def transform-data-authority
   "Transform for a `data_authority` column. NULL passes through: the column is NOT NULL on `metabase_table`, but
@@ -191,7 +196,8 @@
                  (= new-data-source :metabase-transform))
         (throw (ex-info "Cannot set data_source to metabase-transform"
                         {:status-code 400})))))
-  (when (and (contains? changes :visibility_type)
+  (when (and (not mi/*deserializing?*)
+             (contains? changes :visibility_type)
              (contains? changes :data_layer)
              (not= (keyword (:visibility_type changes)) (keyword (:visibility_type original-table)))
              (not= (keyword (:data_layer changes)) (keyword (:data_layer original-table))))
@@ -210,6 +216,9 @@
                           (not= (keyword data_layer)
                                 (keyword original-v2)))]
     (cond
+      (and v1-changing? v2-changing? mi/*deserializing?*)
+      changes
+
       ;; Error: don't allow updating both at once
       (and v1-changing? v2-changing?)
       (throw (ex-info "Cannot update both visibility_type and data_layer"
@@ -483,14 +492,22 @@
         (update-vals (fn [fvs] (->> fvs (map (juxt :field_id :values)) (into {})))))
    :id))
 
+(defn- readable-transforms-by-id
+  [transform-ids]
+  (->> (t2/hydrate (vals (warehouse-schema.db/transforms-by-id transform-ids)) :can_read)
+       (filter :can_read)
+       ;; the Transform `:can_read` hydration puts its answer in the row
+       (map #(dissoc % :can_read))
+       (u/index-by :id)))
+
 (methodical/defmethod t2/batched-hydrate [:model/Table :transform]
-  "Hydrate transforms that created the tables."
+  "Hydrate the transforms that created the tables, nil for a transform the current user cannot read."
   [_model k tables]
   (mi/instances-with-hydrated-data
    tables k
    #(let [transform-ids (->> tables (keep :transform_id) distinct)
           id->transform (when (seq transform-ids)
-                          (warehouse-schema.db/transforms-by-id transform-ids))]
+                          (readable-transforms-by-id transform-ids))]
       (into {}
             (keep (fn [{:keys [id transform_id]}]
                     (when transform_id

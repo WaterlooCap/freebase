@@ -298,7 +298,7 @@
 (defsetting google-auth-client-id
   (deferred-tru "Client ID for Google Sign-In.")
   :encryption :when-encryption-key-set
-  :visibility :public
+  :visibility :admin-write-public-read
   :audit      :getter
   :setter     (fn [client-id]
                 (if (seq client-id)
@@ -319,7 +319,7 @@
 
 (defsetting google-auth-enabled
   (deferred-tru "Is Google Sign-in currently enabled?")
-  :visibility :public
+  :visibility :admin-write-public-read
   :type       :boolean
   :audit      :getter
   :getter     (fn []
