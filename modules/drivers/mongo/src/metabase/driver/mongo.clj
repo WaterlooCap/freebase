@@ -29,7 +29,6 @@
   (:import
    (com.mongodb ConnectionString MongoCommandException MongoSecurityException)
    (com.mongodb.client MongoClient MongoDatabase)
-   (com.mongodb.spi.dns DnsClient)
    (javax.naming.directory Attribute Attributes InitialDirContext)
    (org.bson.types Binary ObjectId)))
 
@@ -52,12 +51,13 @@
 
 (driver/register! :mongo)
 
-(def ^DnsClient ^:private no-op-dns-client
-  ;; `ConnectionString` resolves TXT records while parsing an SRV URI. Host extraction must be deterministic and
-  ;; side-effect free. The actual client performs TXT/SRV discovery later, and every discovered server address
-  ;; ultimately goes through the guarded transport resolver.
-  (reify DnsClient
-    (getResourceRecordData [_ _ _] [])))
+(defmethod driver/disallowed-connection-parameters :mongo
+  [_driver]
+  [;; Sends every connection through a chosen SOCKS5 proxy, which skips the checks on the addresses connected to
+   "proxyHost"
+   ;; The `authMechanism` that sends the host's own service-account token to the server. A value rather than a
+   ;; parameter name, caught because the whole options string is searched
+   "MONGODB-OIDC"])
 
 (defn- srv-target-hosts
   "Resolve the `_mongodb._tcp.<host>` SRV record that a `mongodb+srv://` connection string expands to, returning the
@@ -103,11 +103,15 @@
     ;; fallback would have us validate a host the driver may never use. Better to report that we cannot say what the
     ;; hosts are, which [[metabase.driver.util/validate-connection-hosts!]] turns into a refusal.
     (let [conn-string (mongo.connection/db-details->connection-string details)
-          hosts       (vec (.getHosts (ConnectionString. conn-string no-op-dns-client)))
+          hosts       (vec (.getHosts (ConnectionString. conn-string mongo.db/no-op-dns-client)))
           hosts       (cond-> hosts
                         (str/starts-with? conn-string "mongodb+srv://")
                         (into (mapcat srv-target-hosts hosts)))]
       (driver/hosts-from-details {:host (str/join "," hosts)} [:host]))))
+
+(defmethod driver/validate-db-details! :mongo
+  [_driver details]
+  (mongo.db/validate-db-details! details))
 
 (defmethod driver/can-connect? :mongo
   [_ db-details]

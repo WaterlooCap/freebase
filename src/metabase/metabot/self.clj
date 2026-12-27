@@ -34,6 +34,7 @@
    [metabase.util.i18n :refer [tru]]
    [metabase.util.json :as json]
    [metabase.util.log :as log]
+   [metabase.util.malli.registry :as mr]
    [metabase.util.o11y :refer [with-span]]))
 
 (set! *warn-on-reflection* true)
@@ -545,17 +546,34 @@
                      #(reduce rf* init (make-source))
                      (fn [_e] (not @emitted?))))))))))))
 
+(defn- json-schema->malli
+  "Malli equivalent of `json-schema`, for the JSON Schema subset [[core/LLMRequestOpts]] accepts as `:schema`."
+  [{:keys [type properties required additionalProperties items minimum maximum]}]
+  (let [schema (case type
+                 "object"  (into [:map {:closed (false? additionalProperties)}]
+                                 (for [[k v] properties]
+                                   [(keyword k) {:optional (not-any? #{(name k)} required)} (json-schema->malli v)]))
+                 "array"   [:sequential (if items (json-schema->malli items) :any)]
+                 "string"  :string
+                 "integer" :int
+                 "number"  number?
+                 "boolean" :boolean
+                 :any)]
+    (if (or minimum maximum)
+      (cond-> [:and schema]
+        minimum (conj [:>= minimum])
+        maximum (conj [:<= maximum]))
+      schema)))
+
 (defn- structured-output-in-text
-  "JSON in the text reply of a model that answered without calling the structured-output tool, as Claude Opus and
-  Sonnet 5.5 may under `tool_choice: auto` (they reject a forced tool call). Tries the whole reply, then each fenced
-  code block from the last one back, and keeps the first JSON object that has every top-level key `json-schema`
-  requires. Keys are keywordized, as tool-call arguments are. Nil when nothing matches."
+  "JSON matching `json-schema` in the text reply of a model that didn't call the structured-output tool.
+  Tries the whole reply, then each fenced code block in it from the last one back. Nil when none of them matches."
   [parts json-schema]
-  (let [text     (str/join (keep #(when (= :text (:type %)) (:text %)) parts))
-        required (map keyword (:required json-schema))]
+  (let [text   (str/join (keep #(when (= :text (:type %)) (:text %)) parts))
+        schema (json-schema->malli json-schema)]
     (some (fn [candidate]
-            (let [value (try (json/decode+kw candidate) (catch Exception _ nil))]
-              (when (and (map? value) (every? #(contains? value %) required))
+            (let [value (try (json/decode-document+kw candidate) (catch Exception _ nil))]
+              (when (mr/validate schema value)
                 value)))
           (cons text (reverse (map second (re-seq #"(?is)```(?:json)?\s*(.*?)```" text)))))))
 
@@ -646,8 +664,10 @@
                               {:parts parts :error error :error-code "llm-stream-error"}))
 
               :else
-              (if-let [from-text (structured-output-in-text parts json-schema)]
-                {:result from-text :parts parts}
+              (if-let [output (structured-output-in-text parts json-schema)]
+                (do (log/info "LLM answered in text instead of calling the structured-output tool"
+                              {:provider provider :model model :tag (:tag opts)})
+                    {:result output :parts parts})
                 (throw (ex-info "LLM returned no tool call in structured response"
                                 {:parts parts}))))))))))
 
@@ -670,8 +690,9 @@
                     tracking fields and [[call-llm-structured-with-trace]] for
                     `:required-permission`.
 
-  Returns the parsed JSON map from the forced tool call. For access to the
-  full streamed trace (non-tool text), see
+  Returns the parsed JSON map from the forced tool call. When the model answers
+  in text instead, the JSON in that text is returned if it matches `json-schema`.
+  For access to the full streamed trace (non-tool text), see
   [[call-llm-structured-with-trace]]."
   [provider-and-model messages json-schema temperature max-tokens opts]
   (:result (call-llm-structured-with-trace

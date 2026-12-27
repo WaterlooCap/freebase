@@ -281,6 +281,45 @@
     (update tools (dec (count tools)) assoc :cache_control {:type "ephemeral"})
     tools))
 
+(defn- cacheable-block?
+  "Whether a content `block` can carry a `cache_control` marker: thinking blocks and blank text blocks cannot."
+  [{block-type :type, :keys [text]}]
+  (not (or (#{"thinking" "redacted_thinking"} block-type)
+           (and (= "text" block-type) (str/blank? text)))))
+
+(defn- last-cacheable-index
+  "The index of the last block in `blocks` that can carry a `cache_control` marker, or nil."
+  [blocks]
+  (last (keep-indexed (fn [i block] (when (cacheable-block? block) i)) blocks)))
+
+(defn move-cache-control-to-last-block
+  "Move the top-level `cache_control` of a Messages request `body` to the last block of its last message that can
+  carry it.
+
+    {:cache_control {:type \"ephemeral\"}
+     :messages      [{:role \"user\" :content [{:type \"text\" :text \"hi\"}]}]}
+    ;; =>
+    {:messages [{:role \"user\" :content [{:type \"text\" :text \"hi\" :cache_control {:type \"ephemeral\"}}]}]}
+
+  This is the block-level form of the top-level key, for an endpoint that rejects the key. Thinking blocks and blank
+  text blocks cannot carry a marker, so it uses the nearest earlier block that can carry one, inside the last message
+  only. When there is none, no block gets a marker. A marker already on the chosen block is replaced. A string
+  `content` that gets the marker becomes a text block. A body without the top-level key is returned unchanged."
+  [{cache-control :cache_control, :keys [messages] :as body}]
+  ;; Anthropic's automatic caching puts the marker on "the last cacheable block", and "silently walks backward to
+  ;; find the nearest eligible block" (https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
+  (let [body (dissoc body :cache_control)]
+    (if-not cache-control
+      body
+      ;; `vec` makes list `messages` and list `content` indexable for `assoc-in`.
+      (let [messages    (vec messages)
+            message-idx (dec (count messages))
+            blocks      (vec (->content-blocks (:content (get messages message-idx))))
+            block-idx   (last-cacheable-index blocks)]
+        (cond-> body
+          block-idx (assoc :messages (assoc-in messages [message-idx :content]
+                                               (assoc-in blocks [block-idx :cache_control] cache-control))))))))
+
 (def ^:private system-cache-breakpoint-sentinel
   "Literal marker placed in selmer templates to indicate where the static cacheable
   prefix ends and the dynamic per-request suffix begins. Anthropic-only; ignored
@@ -338,6 +377,7 @@
    "claude-sonnet-5"            {:display-name "Claude Sonnet 5"   :max-tokens 128000 :context-window 1000000}
    "claude-sonnet-4-6"          {:display-name "Claude Sonnet 4.6" :max-tokens 128000 :context-window 1000000}
    "claude-sonnet-4-5-20250929" {:display-name "Claude Sonnet 4.5" :max-tokens  64000 :context-window  200000}
+   ;; Waterloo fork: upstream 64 does not list Haiku 5.5.
    "claude-haiku-5-5"           {:display-name "Claude Haiku 5.5"  :max-tokens 128000 :context-window 1000000}
    "claude-haiku-4-5-20251001"  {:display-name "Claude Haiku 4.5"  :max-tokens  64000 :context-window  200000}})
 
@@ -412,25 +452,24 @@
   (get-in supported-models [(strip-vendor-prefix model) :context-window]))
 
 (defn- claude-model-version
-  "`[family major minor]` for a Claude opus/sonnet/haiku/fable/mythos model id, or nil.
-  The minor version is one or two digits, so a date suffix doesn't read as one: `claude-opus-4-20250514` is 4.0."
+  "`[family major minor]` for a Claude opus/sonnet/haiku model id, or nil.
+  The minor version is one or two digits, so a date suffix doesn't read as one: `claude-opus-5-20261005` is 5.0."
   [model]
   ;; the minor version accepts both separators: canonical ids are hyphenated (claude-opus-4-8)
   ;; but Azure admins name deployments freely, and the dotted display-name spelling
   ;; (claude-opus-4.8) is the norm for the GPT family next to it
-  (when-let [[_ family major minor] (re-find #"^claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[-.](\d{1,2})(?!\d))?"
+  (when-let [[_ family major minor] (re-find #"^claude-(opus|sonnet|haiku)-(\d+)(?:[-.](\d{1,2})(?!\d))?"
                                              (strip-vendor-prefix model))]
     [family (parse-long major) (or (some-> minor parse-long) 0)]))
 
 (defn- model-current-gen?
-  "Current-generation Claude (Fable, Mythos, Opus >=4.7, Sonnet >=5, Haiku >=5): no sampling params;
+  "Current-generation Claude (Fable, Opus >=4.7, Sonnet >=5, Haiku >=5): no sampling params;
   thinking streams via `display: summarized`."
   [model]
   (or (str/starts-with? (strip-vendor-prefix model) "claude-fable")
       (when-let [[family major minor] (claude-model-version model)]
         (case family
-          ("fable" "mythos") true
-          "opus"             (or (> major 4) (and (= major 4) (>= minor 7)))
+          "opus"   (or (> major 4) (and (= major 4) (>= minor 7)))
           ("sonnet" "haiku") (>= major 5)))))
 
 (defn- model-supports-temperature?
@@ -438,6 +477,20 @@
   were removed starting with Claude Opus 4.7 and Sonnet 5."
   [model]
   (not (model-current-gen? model)))
+
+(defn- model-supports-forced-tool-choice?
+  "Whether `model` accepts a forced `tool_choice` (`any`, or a named tool). Opus and Sonnet reject one from 5.5 on;
+  every Haiku accepts one."
+  [model]
+  (if-let [[family major minor] (claude-model-version model)]
+    (or (= family "haiku") (< major 5) (and (= major 5) (< minor 5)))
+    true))
+
+(def ^:private unforced-structured-output-token-floor
+  "Smallest `max_tokens` for structured output on a model that can't be forced to call the tool.
+  It answers under `auto` after thinking first, which bills against the same cap. The value is the floor the other
+  adapters give thinking-only models."
+  2048)
 
 (defn- model-thinking-config
   "Thinking config that streams reasoning for `model`, or nil where we don't enable
@@ -455,7 +508,7 @@
 
 (def ^:private fast-mode-models
   "The models Anthropic documents fast mode for: https://code.claude.com/docs/en/fast-mode"
-  #{"claude-opus-4-8" "claude-opus-5"})
+  #{"claude-opus-4-8" "claude-opus-5" "claude-opus-5-5"})
 
 (defn fast-mode-model?
   "Whether `model` supports Anthropic fast mode. Never through the AI proxy: fast mode is premium-priced,
@@ -463,30 +516,6 @@
   [model ai-proxy?]
   (and (not ai-proxy?)
        (contains? fast-mode-models (strip-vendor-prefix model))))
-
-(def ^:private first-version-rejecting-forced-tool-choice
-  "The first `[major minor]` of each Claude family that rejects a forced `tool_choice`:
-  https://platform.claude.com/docs/en/api/errors#forced-tool-use-not-supported
-  A family missing here accepts one in every version, as Haiku 4.5 and 5.5 do:
-  https://platform.claude.com/docs/en/agents-and-tools/tool-use/define-tools#forcing-tool-use"
-  {"opus"   [5 5]
-   "sonnet" [5 5]
-   "fable"  [5 1]
-   "mythos" [5 1]})
-
-(defn- model-supports-forced-tool-choice?
-  "Whether `model` accepts a forced `tool_choice` (`any`, or a named tool).
-  True for a model id that isn't a recognizable Claude version."
-  [model]
-  (let [[family major minor] (claude-model-version model)
-        first-rejecting      (get first-version-rejecting-forced-tool-choice family)]
-    (or (nil? first-rejecting)
-        (neg? (compare [major minor] first-rejecting)))))
-
-(def ^:private unforced-structured-output-token-floor
-  "Smallest `max_tokens` for structured output on a model that can't be forced to call the tool.
-  It answers under `auto` and thinks first (these models think by default), which bills against the same cap."
-  2048)
 
 (mu/defn claude-request-body
   "Build the Anthropic Messages API request body for an LLM request.
@@ -496,11 +525,12 @@
   restrictions, which the model-id-derived config and the suppression rules below cannot describe."
   [{:keys [model system input tools schema tool_choice temperature max-tokens reasoning? reasoning-config fast? ai-proxy?]
     :or   {model "claude-haiku-4-5" reasoning? true}} :- core/LLMRequestOpts]
-  (let [can-force? (model-supports-forced-tool-choice? model)
+  (let [forced?   (and (or schema (= "required" (some-> tool_choice name)))
+                       (model-supports-forced-tool-choice? model))
         ;; forced tool choice (structured output, or "required") is incompatible
         ;; with thinking — suppress it there.
         thinking  (or reasoning-config
-                      (when-not (or (not reasoning?) schema (= "required" (some-> tool_choice name)))
+                      (when (and reasoning? (not forced?))
                         (model-thinking-config model)))
         fast?     (and fast? (fast-mode-model? model ai-proxy?))
         input     (cond->> input
@@ -517,7 +547,7 @@
              :messages      messages}
       system            (assoc :system (system->cached-content-blocks system))
       all-tools         (assoc :tools all-tools)
-      schema            (assoc :tool_choice (if can-force?
+      schema            (assoc :tool_choice (if forced?
                                               {:type "tool"
                                                :name "structured_output"}
                                               {:type "auto"})
@@ -525,13 +555,13 @@
                                         :description  "Output structured data"
                                         :input_schema schema}])
 
-      (and schema (not can-force?))
+      (and schema max-tokens (not forced?))
       (update :max_tokens max unforced-structured-output-token-floor)
 
       (and all-tools tool_choice)
       (assoc :tool_choice (case (name tool_choice)
                             "auto"     {:type "auto"}
-                            "required" (if can-force? {:type "any"} {:type "auto"})))
+                            "required" (if forced? {:type "any"} {:type "auto"})))
 
       thinking          (assoc :thinking thinking)
 

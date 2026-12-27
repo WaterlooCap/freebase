@@ -250,19 +250,20 @@
   `list-models` returns the intersection of this map with the mantle `/v1/models` catalog.
   Excludes `openai.gpt-oss*`, which are not invokable through the mantle `/openai/v1` routes.
   Context windows are from the per-model cards at https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html"
-  {"anthropic.claude-fable-5"   {:display-name "Claude Fable 5"        :context-window 1000000}
-   "anthropic.claude-opus-5-5"  {:display-name "Claude Opus 5.5"       :context-window 1000000}
-   "anthropic.claude-opus-5"    {:display-name "Claude Opus 5"         :context-window 1000000}
-   "anthropic.claude-opus-4-8"  {:display-name "Claude Opus 4.8"       :context-window 1000000}
-   "anthropic.claude-opus-4-7"  {:display-name "Claude Opus 4.7"       :context-window 1000000}
-   "anthropic.claude-sonnet-5-5" {:display-name "Claude Sonnet 5.5"    :context-window 1000000}
-   "anthropic.claude-sonnet-5"  {:display-name "Claude Sonnet 5"       :context-window 1000000}
-   "anthropic.claude-haiku-5-5" {:display-name "Claude Haiku 5.5"      :context-window 1000000}
-   "anthropic.claude-haiku-4-5" {:display-name "Claude Haiku 4.5"      :context-window 200000}
-   "openai.gpt-5.4"             {:display-name "GPT-5.4"               :context-window 272000}
-   "openai.gpt-5.4-2026-03-05"  {:display-name "GPT-5.4 (2026-03-05)"  :context-window 272000}
-   "openai.gpt-5.5"             {:display-name "GPT-5.5"               :context-window 272000}
-   "openai.gpt-5.5-2026-04-23"  {:display-name "GPT-5.5 (2026-04-23)"  :context-window 272000}})
+  {"anthropic.claude-fable-5"    {:display-name "Claude Fable 5"        :context-window 1000000}
+   "anthropic.claude-opus-5-5"   {:display-name "Claude Opus 5.5"       :context-window 1000000}
+   "anthropic.claude-opus-5"     {:display-name "Claude Opus 5"         :context-window 1000000}
+   "anthropic.claude-opus-4-8"   {:display-name "Claude Opus 4.8"       :context-window 1000000}
+   "anthropic.claude-opus-4-7"   {:display-name "Claude Opus 4.7"       :context-window 1000000}
+   "anthropic.claude-sonnet-5-5" {:display-name "Claude Sonnet 5.5"     :context-window 1000000}
+   "anthropic.claude-sonnet-5"   {:display-name "Claude Sonnet 5"       :context-window 1000000}
+   ;; Waterloo fork: upstream 64 does not list Haiku 5.5.
+   "anthropic.claude-haiku-5-5"  {:display-name "Claude Haiku 5.5"      :context-window 1000000}
+   "anthropic.claude-haiku-4-5"  {:display-name "Claude Haiku 4.5"      :context-window 200000}
+   "openai.gpt-5.4"              {:display-name "GPT-5.4"               :context-window 272000}
+   "openai.gpt-5.4-2026-03-05"   {:display-name "GPT-5.4 (2026-03-05)"  :context-window 272000}
+   "openai.gpt-5.5"              {:display-name "GPT-5.5"               :context-window 272000}
+   "openai.gpt-5.5-2026-04-23"   {:display-name "GPT-5.5 (2026-04-23)"  :context-window 272000}})
 
 (defn context-window-tokens
   "The input context window for `model`, or nil when it isn't one we know."
@@ -338,10 +339,15 @@
 (defn ->mantle-anthropic-body
   "Adapt a canonical Anthropic Messages request body for the mantle endpoint.
 
-  Bedrock mantle rejects the top-level `cache_control` key. Content-block-level `cache_control` markers are accepted
-  and left alone."
+  The top-level `cache_control`, which caches the message history, moves onto a block of the last
+  message (see [[claude/move-cache-control-to-last-block]])."
   [body]
-  (dissoc body :cache_control))
+  ;; Not every Claude model on Bedrock accepts the top-level key. Anthropic says that `bedrock-runtime` returns a 400
+  ;; for it (https://platform.claude.com/docs/en/build-with-claude/prompt-caching). AWS lists the Claude models that
+  ;; accept it, and says the others return a `ValidationException`
+  ;; (https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html). Both pages document a block-level
+  ;; marker for every Claude model.
+  (claude/move-cache-control-to-last-block body))
 
 (mu/defn bedrock-raw
   "Perform a streaming request to the Bedrock mantle endpoint.

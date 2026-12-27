@@ -75,6 +75,32 @@
             :serverInfo      server-info}
      instructions (assoc :instructions instructions))))
 
+(def ^:private standard-input-schema-client-names
+  "Words in a lowercased `clientInfo.name` that mark a client known to read the standard MCP input schemas."
+  ;; VS Code's Copilot is left out: it coerces a `null` argument to `false`, `0` or `""` before sending the call, while
+  ;; the strict schemas type that argument with `null`, which it leaves alone.
+  #{"claude" "codex" "cursor" "zed"})
+
+(def ^:private copilot-studio-client-names
+  "Lowercased `clientInfo.name`s that Copilot Studio initializes with: \"mcs\" for classic agents, the other two for
+  agents from its newer builder."
+  ;; Matched whole, since they are not distinctive enough to match as words of a longer name.
+  ;; Classic agents ask the user for every required argument they can't fill. Copilot Studio truncates any agent's
+  ;; input schema at a type array, such as the `["object", "null"]` the strict schemas give `execute_query`'s `query`,
+  ;; according to its MCP known issues.
+  #{"mcs" "mcptoolslistclient" "agenticloop"})
+
+(defn- standard-input-schema-client?
+  "True when `client-name`, from the `initialize` handshake, names a client that should get the standard input schemas:
+  one known to read them, or a Copilot Studio agent, which breaks on the strict ones.
+  Every other client gets the OpenAI strict ones."
+  [client-name]
+  (boolean (when (string? client-name)
+             (let [client-name (u/lower-case-en client-name)]
+               (or (copilot-studio-client-names client-name)
+                   ;; whole words only, so `zed` doesn't match inside "standardized"
+                   (some standard-input-schema-client-names (str/split client-name #"[^a-z0-9]+")))))))
+
 (defn- mcp-app-ui-capability?
   "Return true if initialize params advertise support for MCP Apps HTML resources."
   [params]
@@ -372,9 +398,12 @@
       ;; Initialize: create session and return response with session header
       (and (not batch?) (valid-message? body) (= "initialize" (:method body)))
       (let [params           (:params body)
+            client-name      (get-in params [:clientInfo :name])
             supports-mcp-ui? (mcp-app-ui-capability? params)
-            session-id       (mcp.session/create! user-id {:supports-mcp-ui?
-                                                           supports-mcp-ui?})
+            session-id       (mcp.session/create!
+                              user-id
+                              {:supports-mcp-ui?        supports-mcp-ui?
+                               :standard-input-schemas? (standard-input-schema-client? client-name)})
             init-response (handle-initialize (:id body) params capabilities instructions)]
         ;; Record the session row (EE-only, best-effort). Identity + PII are captured once
         ;; here, from the on-thread request, and never overwritten.

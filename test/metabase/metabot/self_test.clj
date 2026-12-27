@@ -126,9 +126,6 @@
                                                llm-openai-api-key     "sk-test-key"]
               (doseq [[model expected] [["anthropic/test-model"   {:type "any"}]
                                         ["metabase/anthropic/claude-sonnet-4-6" {:type "any"}]
-                                        ["anthropic/claude-haiku-5-5" {:type "any"}]
-                                        ["anthropic/claude-opus-5-5" {:type "auto"}]
-                                        ["anthropic/claude-sonnet-5-5" {:type "auto"}]
                                         ["openrouter/test-model" "required"]
                                         ["openai/test-model"     "required"]]]
                 (try
@@ -576,6 +573,107 @@
                      :error      {:message (str "Tool `analyze_chart` does not exist. "
                                                 "Available tools: convert-currency, get-time, mock-llm, no-arg.")}})
               result)))))
+
+(defn- releasable-tool
+  "A tool entry named `tool-name` whose call delivers `started`, then waits until `release` is delivered."
+  [tool-name runs-alone? started release]
+  {:tool-name   tool-name
+   :doc         "Waits until the test releases it."
+   :schema      [:=> [:cat [:map {:closed true}]] :any]
+   :runs-alone? runs-alone?
+   :fn          (fn [_]
+                  (deliver started true)
+                  @release
+                  {:output "ok"})})
+
+(defn- response-chunks
+  "The chunks of one model response that calls each tool in `tool-names`, in order, with the call IDs `call-0`,
+   `call-1` and so on."
+  [tool-names]
+  (test-util/parts->aisdk-chunks
+   (map-indexed (fn [i tool-name]
+                  {:type :tool-input :id (str "call-" i) :function tool-name :arguments {}})
+                tool-names)))
+
+(defn- tool-output-count
+  "How many tool results `chunks` holds."
+  [chunks]
+  (count (filter #(= :tool-output-available (:type %)) chunks)))
+
+(deftest ^:parallel tool-executor-xf-runs-alone-test
+  (testing "a call that runs alone starts after the calls before it in the response, and the calls after it wait for it"
+    (let [calls    ["before" "alone" "after"]
+          started  (zipmap calls (repeatedly promise))
+          release  (zipmap calls (repeatedly promise))
+          tools    (into {} (for [tool-name calls]
+                              [tool-name (releasable-tool tool-name (= "alone" tool-name)
+                                                          (started tool-name) (release tool-name))]))
+          response (future (into [] (self.core/tool-executor-xf tools) (response-chunks calls)))
+          starts?  #(deref (started %) 5000 false)
+          waits?   #(not (deref (started %) 100 false))]
+      (try
+        (is (starts? "before"))
+        (is (waits? "alone"))
+        (deliver (release "before") true)
+        (is (starts? "alone"))
+        (is (waits? "after"))
+        (deliver (release "alone") true)
+        (is (starts? "after"))
+        (finally
+          (run! #(deliver % true) (vals release))))
+      (is (= 3 (tool-output-count (deref response 5000 nil)))))))
+
+(deftest tool-executor-xf-waiting-calls-leave-the-pool-free-test
+  (testing "calls that wait for a call that runs alone take no thread from the pool that every conversation shares"
+    (let [release   (promise)
+          done      (doto (promise) (deliver true))
+          tools     {"slow"  (releasable-tool "slow" false (promise) release)
+                     "alone" (releasable-tool "alone" true (promise) done)
+                     "after" (releasable-tool "after" false (promise) done)}
+          ;; If the waiting calls held threads, they and the slow call would take all 20 threads of the pool
+          calls     (concat ["slow" "alone"] (repeat 18 "after"))
+          scheduled (promise)
+          response  (future (into [] (comp (self.core/tool-executor-xf tools)
+                                           (map (fn [chunk]
+                                                  (when (= :text-delta (:type chunk))
+                                                    (deliver scheduled true))
+                                                  chunk)))
+                                  (concat (response-chunks calls) [{:type :text-delta :id "text" :delta "Done."}])))
+          unrelated (promise)]
+      (try
+        (is (deref scheduled 5000 false))
+        (.execute ^java.util.concurrent.Executor @#'self.core/tool-executor ^Runnable #(deliver unrelated true))
+        (is (deref unrelated 5000 false))
+        (finally
+          (deliver release true)))
+      (is (= 20 (tool-output-count (deref response 5000 nil)))))))
+
+(deftest tool-executor-xf-returns-results-in-call-order-test
+  (testing "calls that run at the same time and finish in reverse order return their results in call order"
+    (let [n        10
+          ids      (mapv #(str "call-" %) (range n))
+          all-in   (java.util.concurrent.CountDownLatch. n)
+          finished (vec (repeatedly n promise))
+          together (atom [])
+          order    (atom [])
+          tools    {"ordinary" {:tool-name "ordinary"
+                                :doc       "Waits until every call has started, then for the call after it to finish."
+                                :schema    [:=> [:cat [:map {:closed true} [:i :int]]] :any]
+                                :fn        (fn [{:keys [i]}]
+                                             (.countDown all-in)
+                                             (swap! together conj
+                                                    (.await all-in 5 java.util.concurrent.TimeUnit/SECONDS))
+                                             (some-> (get finished (inc i)) (deref 5000 nil))
+                                             (swap! order conj i)
+                                             (deliver (finished i) true)
+                                             {:output (str i)})}}
+          result   (into [] (self.core/tool-executor-xf tools)
+                         (test-util/parts->aisdk-chunks (for [i (range n)]
+                                                          {:type :tool-input :id (ids i) :function "ordinary"
+                                                           :arguments {:i i}})))]
+      (is (= (repeat n true) @together))
+      (is (= (reverse (range n)) @order))
+      (is (= ids (keep #(when (= :tool-output-available (:type %)) (:toolCallId %)) result))))))
 
 ;;; tool argument validation tests
 
@@ -1338,6 +1436,58 @@
                 "the provider error message is surfaced, not hidden behind 'no tool call'")
             (is (= "llm-stream-error" (:error-code (ex-data e))))))))))
 
+(deftest call-llm-structured-text-reply-test
+  (llm.tu/with-default-connections
+    (let [schema {:type                 "object"
+                  :properties           {"title" {:type "string"}
+                                         "tags"  {:type "array" :items {:type "string"}}
+                                         "score" {:type "number" :minimum 0 :maximum 1}}
+                  :required             ["title"]
+                  :additionalProperties false}
+          answer {:title "Q2 revenue" :tags ["revenue"] :score 0.5}
+          reply  (fn [text] {:type :text :id "t1" :text text})
+          fenced (fn [json-text] (str "Here you go:\n```json\n" json-text "\n```"))
+          call!  (fn [& parts]
+                   (mt/with-dynamic-fn-redefs [openrouter/openrouter
+                                               (constantly (test-util/mock-llm-response
+                                                            (cons {:type :start :id "m1"} parts)))]
+                     (self/call-llm-structured "openrouter/test-model" [{:role "user" :content "test"}]
+                                               schema 0.3 1024 {:tag "metabot_agent"})))]
+      (testing "a model that answers in text instead of calling the tool has its JSON used"
+        (are [text] (= answer (call! (reply text)))
+          (json/encode answer)
+          (fenced (json/encode answer))))
+      (testing "the last fenced code block that matches the schema is used"
+        (are [text] (= answer (call! (reply text)))
+          (str (fenced (json/encode {:title "Draft"})) "\n" (fenced (json/encode answer)))
+          (str (fenced (json/encode answer)) "\n" (fenced (json/encode {:title 42})))))
+      (testing "a line break the model left unescaped inside a string doesn't stop the JSON from being used"
+        (are [text] (= {:title "Q2 revenue\nby region"} (call! (reply text)))
+          "{\"title\": \"Q2 revenue\nby region\"}"
+          (fenced "{\"title\": \"Q2 revenue\nby region\"}")))
+      (testing "a text reply without JSON matching the schema still fails"
+        (are [text] (thrown-with-msg? clojure.lang.ExceptionInfo #"no tool call" (call! (reply text)))
+          "Q2 revenue"
+          "{\"title\": \"Q2 revenue\""
+          (json/encode {:tags ["revenue"]})
+          (json/encode {:title "Q2 revenue" :note "x"})
+          (json/encode {:title 42})
+          (json/encode {:title "Q2 revenue" :tags [1]})
+          (json/encode {:title "Q2 revenue" :score 2})))
+      (testing "JSON followed by anything but whitespace is not used, in the whole reply or in a fence"
+        (are [text] (thrown-with-msg? clojure.lang.ExceptionInfo #"no tool call" (call! (reply text)))
+          (str (json/encode answer) " Hope that helps!")
+          (str (json/encode answer) (json/encode {:title "Other"}))
+          (fenced (str (json/encode answer) " Hope that helps!"))
+          (fenced (str (json/encode answer) (json/encode {:title "Other"})))))
+      (testing "a tool call is used as is, whatever text comes with it"
+        (is (= {:title "From the tool"}
+               (call! (reply (json/encode answer))
+                      {:type      :tool-input
+                       :id        "c1"
+                       :function  "structured_output"
+                       :arguments {:title "From the tool"}})))))))
+
 (deftest call-llm-does-not-replay-after-partial-emission-test
   (llm.tu/with-default-connections
     (testing "a retryable failure AFTER parts were emitted does not replay the stream (no duplicate output / re-run tools)"
@@ -1619,29 +1769,6 @@
                 (is (some #(str/includes? (:message %) "call-2") logs))
                 (is (not (str/includes? (pr-str [events spans logs]) "jane_doe"))
                     "a name the model made up never reaches analytics, spans or logs")))))))))
-
-(deftest call-llm-structured-text-reply-test
-  (testing "a model that answers in text instead of calling the structured-output tool still yields its JSON"
-    (let [schema {:type "object" :properties {:questions {:type "array" :items {:type "string"}}} :required ["questions"]}
-          call!  (fn [text]
-                   (llm.tu/with-default-connections
-                     (mt/with-dynamic-fn-redefs [openrouter/openrouter
-                                                 (constantly (test-util/mock-llm-response
-                                                              [{:type :start :id "msg-1"}
-                                                               {:type :text :id "t1" :text text}]))]
-                       (self/call-llm-structured "openrouter/test-model" [{:role "user" :content "test"}]
-                                                 schema 0.3 1024 {:tag "test-tag"}))))]
-      (testing "the whole reply is the JSON object"
-        (is (= {:questions ["How many orders?"]}
-               (call! "{\"questions\": [\"How many orders?\"]}"))))
-      (testing "the JSON is in a fenced block, and the last matching block wins"
-        (is (= {:questions ["B"]}
-               (call! "Here you go:\n```json\n{\"questions\": [\"A\"]}\n```\nRevised:\n```json\n{\"questions\": [\"B\"]}\n```"))))
-      (testing "JSON without the required keys, or no JSON at all, is still an error"
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"LLM returned no tool call"
-                              (call! "{\"answer\": 42}")))
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"LLM returned no tool call"
-                              (call! "I can't help with that.")))))))
 
 (deftest call-llm-structured-snowplow-test
   (llm.tu/with-default-connections

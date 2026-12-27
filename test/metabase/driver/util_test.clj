@@ -1021,11 +1021,53 @@
     (catch clojure.lang.ExceptionInfo e
       (assoc (ex-data e) :message (ex-message e)))))
 
+(deftest ^:parallel parse-operator-allowed-connection-parameters-test
+  (let [parse #'driver.u/parse-operator-allowed-connection-parameters]
+    (is (= {:athena ["ProfileName" "CredentialsProvider" "LogPath"], :mysql ["autoDeserialize"]}
+           (parse "athena=ProfileName, CredentialsProvider; mysql=autoDeserialize;athena=LogPath;")))
+    (is (= {} (parse nil) (parse "") (parse " ; ")))
+    (doseq [bad ["athena" "athena=" "=ProfileName" "athena= , "]]
+      (testing (pr-str bad)
+        (is (thrown? clojure.lang.ExceptionInfo (parse bad)))))))
+
+(deftest ^:synchronized operator-allowed-connection-parameters-are-not-refused-test
+  (mt/with-temp-env-var-value! [mb-allow-connection-parameters "metabase.driver.util-test/denylist-driver=TEST_SETTING"]
+    (is (nil? (driver.u/disallowed-connection-parameter ::denylist-driver "testSetting=1")))
+    (is (= "otherSetting" (driver.u/disallowed-connection-parameter ::denylist-driver "otherSetting=1")))
+    (is (nil? (validation-error ::denylist-driver {:additional-options "testSetting=x", :testSetting "x"}))))
+  (testing "only for the driver it was allowed for"
+    (mt/with-temp-env-var-value! [mb-allow-connection-parameters "h2=testSetting"]
+      (is (= "testSetting" (driver.u/disallowed-connection-parameter ::denylist-driver "testSetting=1"))))))
+
+(deftest ^:parallel check-operator-allowed-connection-parameters-test
+  (let [check! #'driver.u/check-operator-allowed-connection-parameters]
+    (is (nil? (check! {:h2 ["socket_factory" "notOnTheList"]})))
+    (testing "an unknown driver fails"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown driver not-a-driver"
+                            (check! {:not-a-driver ["socketFactory"]}))))))
+
+(deftest ^:synchronized allow-connection-parameters-startup-validation-test
+  (testing "a value naming registered drivers passes"
+    (mt/with-temp-env-var-value! [mb-allow-connection-parameters "h2=socketFactory"]
+      (is (nil? (startup/def-startup-validation! :metabase.driver.util/allow-connection-parameters)))))
+  (testing "an unknown driver stops startup"
+    (mt/with-temp-env-var-value! [mb-allow-connection-parameters "not-a-driver=socketFactory"]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown driver not-a-driver"
+                            (startup/def-startup-validation! :metabase.driver.util/allow-connection-parameters)))))
+  (testing "a malformed value stops startup"
+    (mt/with-temp-env-var-value! [mb-allow-connection-parameters "h2"]
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (startup/def-startup-validation! :metabase.driver.util/allow-connection-parameters))))))
+
 (deftest ^:parallel validate-connection-parameters!-normalizes-names-test
   (doseq [opts ["testSetting=x" "TEST_SETTING=x" "test.setting=x" "%74est%53etting=x" "teſtSetting=x"]]
     (testing (pr-str opts)
       (is (= {:status-code 400 :disallowed-key "testSetting" :message "Potentially dangerous keys in additional options"}
              (validation-error ::denylist-driver {:additional-options opts})))))
+  (doseq [flags [";testSetting=x" "?TEST_SETTING=x" "#hiveconf:test.setting=x"]]
+    (testing (pr-str flags)
+      (is (= {:status-code 400 :disallowed-key "testSetting" :message "Potentially dangerous keys in JDBC flags"}
+             (validation-error ::denylist-driver {:jdbc-flags flags})))))
   (doseq [k [:TEST_SETTING :test-setting "test%53etting" :teſtSetting]]
     (testing (pr-str k)
       (is (=? {:status-code 400 :message "Potentially dangerous keys in connection details"}
@@ -1034,7 +1076,8 @@
     (is (=? {:status-code 400 :detail :db}
             (validation-error ::denylist-driver {:db "a?testSetting=x"}))))
   (is (nil? (validation-error ::denylist-driver {:host "db.example.com" :port 5432 :db "d" :user "u" :password "p&q;r"
-                                                 :additional-options "harmless=1&other=2"}))))
+                                                 :additional-options "harmless=1&other=2"
+                                                 :jdbc-flags ";transportMode=binary"}))))
 
 (deftest ^:parallel validate-connection-parameters!-url-building-details-test
   (doseq [k   [:host :port :db :dbname :catalog :account]
